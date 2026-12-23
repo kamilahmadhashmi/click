@@ -639,3 +639,74 @@ def test_powershell_format_completion_escapes_help():
     # produced by ZshComplete.
     item = CompletionItem("--at")
     assert pc.format_completion(item) == "plain\n--at\n_"
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (r"mycli sub C:\Users\ann\doc", ["mycli", "sub", r"C:\Users\ann\doc"]),
+        (r"mycli sub C:\Temp\\", ["mycli", "sub", r"C:\Temp\\"]),
+        (
+            r'mycli sub "C:\Program Files\App"',
+            ["mycli", "sub", r"C:\Program Files\App"],
+        ),
+        (
+            r"mycli sub 'C:\Program Files\App'",
+            ["mycli", "sub", r"C:\Program Files\App"],
+        ),
+        (r"mycli sub 'it''s\here'", ["mycli", "sub", r"it's\here"]),
+        (r"mycli sub 'a`b'", ["mycli", "sub", r"a`b"]),
+        (r'mycli sub "a`"b"', ["mycli", "sub", 'a"b']),
+        (r'mycli sub "a""b"', ["mycli", "sub", 'a"b']),
+        (r'mycli sub "a``b"', ["mycli", "sub", "a`b"]),
+        (r"mycli sub C:\My` Dir\file", ["mycli", "sub", r"C:\My Dir\file"]),
+        (r'mycli --path="C:\My Dir"\file', ["mycli", r"--path=C:\My Dir\file"]),
+        (r"mycli sub 'C:\Open Dir", ["mycli", "sub", r"C:\Open Dir"]),
+        (r'mycli sub "C:\Open Dir', ["mycli", "sub", r"C:\Open Dir"]),
+        (r"mycli sub foo`", ["mycli", "sub", "foo"]),
+        (r"mycli `", ["mycli"]),
+        (r'mycli ""', ["mycli", ""]),
+        (r"mycli ''", ["mycli", ""]),
+        ("   ", []),
+    ],
+)
+def test_powershell_split_arg_string(raw: str, expected: list[str]) -> None:
+    assert click.shell_completion._split_powershell_arg_string(raw) == expected
+
+
+def test_powershell_complete_preserves_windows_paths(monkeypatch) -> None:
+    captured: list[str] = []
+
+    def complete(ctx, param, incomplete):
+        captured.append(incomplete)
+        return [CompletionItem(incomplete)]
+
+    cli = Group(
+        "cli",
+        commands=[Command("sub", params=[Argument(["path"], shell_complete=complete)])],
+    )
+    monkeypatch.setenv("COMP_WORDS", r"mycli sub C:\Users\ann\doc")
+    monkeypatch.setenv("COMP_CWORD", "2")
+    pc = PowerShellComplete(cli, {}, "mycli", "_MYCLI_COMPLETE")
+
+    assert pc.get_completion_args() == (["sub"], r"C:\Users\ann\doc")
+    assert pc.complete() == "plain\nC:\\Users\\ann\\doc\n_"
+    assert captured == [r"C:\Users\ann\doc"]
+
+
+@pytest.mark.parametrize(
+    ("prog_name", "expected_literal"),
+    [
+        ("mycli", "'mycli'"),
+        ("my cli", "'my cli'"),
+        ("it's", "'it''s'"),
+        (r"C:\Program Files\my cli.exe", r"'C:\Program Files\my cli.exe'"),
+    ],
+)
+def test_powershell_source_quotes_prog_name(
+    prog_name: str, expected_literal: str
+) -> None:
+    cli = Command(prog_name)
+    source = PowerShellComplete(cli, {}, prog_name, "_CLI_COMPLETE").source()
+    assert f"-CommandName {expected_literal} -ScriptBlock" in source
+    assert f"$response = & {expected_literal} 2>$null" in source

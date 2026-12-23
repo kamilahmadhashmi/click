@@ -208,8 +208,7 @@ complete --no-files --command %(prog_name)s --arguments \
 # Compatible with Windows PowerShell 5.1+ and PowerShell (pwsh) 7+.
 # Uses Register-ArgumentCompleter -Native, which receives the command AST
 # as parsed by PowerShell. The command text is forwarded verbatim through
-# COMP_WORDS so the Python side can reuse the same shlex-based splitting
-# used by the bash/zsh completers.
+# COMP_WORDS so the Python side can split it using PowerShell quoting rules.
 _SOURCE_POWERSHELL = """\
 Register-ArgumentCompleter -Native -CommandName %(prog_name)s -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
@@ -522,8 +521,15 @@ class PowerShellComplete(ShellComplete):
     name: t.ClassVar[str] = "powershell"
     source_template: t.ClassVar[str] = _SOURCE_POWERSHELL
 
+    def source_vars(self) -> _SourceVarsDict:
+        vars_ = super().source_vars()
+        # Single-quote prog_name so paths/names with spaces or quotes stay valid
+        # in both `-CommandName` and the `&` call operator.
+        vars_["prog_name"] = _quote_powershell(self.prog_name)
+        return vars_
+
     def get_completion_args(self) -> tuple[list[str], str]:
-        cwords = split_arg_string(os.environ["COMP_WORDS"])
+        cwords = _split_powershell_arg_string(os.environ["COMP_WORDS"])
         cword = int(os.environ["COMP_CWORD"])
         args = cwords[1:cword]
 
@@ -630,6 +636,84 @@ def split_arg_string(string: str) -> list[str]:
         # the partial token as-is. The quote or escape character is in
         # lex.state, not lex.token.
         out.append(lex.token)
+
+    return out
+
+
+def _quote_powershell(value: str) -> str:
+    """Quote a string as a single-quoted PowerShell literal."""
+    return "'" + value.replace("'", "''") + "'"
+
+
+def _split_powershell_arg_string(string: str) -> list[str]:
+    """Split an argument string using PowerShell quoting and escaping rules.
+
+    Backslashes are preserved as literal characters, the backtick escapes the
+    next character outside single quotes, and doubled quotes escape quotes
+    inside single- or double-quoted strings. Incomplete trailing quotes or
+    backtick escapes do not fail.
+    """
+    out: list[str] = []
+    current: list[str] = []
+    quote: str | None = None
+    in_token = False
+    i = 0
+    length = len(string)
+
+    while i < length:
+        char = string[i]
+
+        if quote == "'":
+            if char == "'":
+                if i + 1 < length and string[i + 1] == "'":
+                    current.append("'")
+                    i += 2
+                    continue
+                quote = None
+            else:
+                current.append(char)
+            i += 1
+            continue
+
+        if quote == '"':
+            if char == '"':
+                if i + 1 < length and string[i + 1] == '"':
+                    current.append('"')
+                    i += 2
+                    continue
+                quote = None
+            elif char == "`":
+                if i + 1 < length:
+                    current.append(string[i + 1])
+                    i += 2
+                    continue
+            else:
+                current.append(char)
+            i += 1
+            continue
+
+        if char.isspace():
+            if in_token:
+                out.append("".join(current))
+                current = []
+                in_token = False
+        elif char in {"'", '"'}:
+            quote = char
+            in_token = True
+        elif char == "`":
+            if i + 1 < length:
+                current.append(string[i + 1])
+                in_token = True
+                i += 2
+                continue
+        else:
+            current.append(char)
+            in_token = True
+
+        i += 1
+
+    if in_token:
+        out.append("".join(current))
 
     return out
 
